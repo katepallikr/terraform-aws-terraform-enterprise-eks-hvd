@@ -1,9 +1,8 @@
 ############################################
-# Stage 3 - Observability: the KP monitoring package, unchanged
-#   monitoring/values-gateway.yaml -> release "dynatrace-collector" (Deployment x2)
-#   monitoring/values-node.yaml    -> release "tfe-node-metrics"   (DaemonSet)
-# Names match KP (namespace, releases, secret), so the test runs exactly
-# what KP gets. The previous sandbox build is in stage3_dynatrace.tf.bak.
+# Stage 3 - Observability via OpenTelemetry only
+#   otel_tfe  (Deployment): TFE /metrics scrape, k8s_cluster, agent OTLP
+#   otel_node (DaemonSet):  kubeletstats per node
+#   Both: memory_limiter + self-monitoring (scrape of own :8888)
 ############################################
 
 variable "dynatrace_env_url" {
@@ -16,124 +15,299 @@ variable "dynatrace_data_ingest_token" {
   sensitive = true
 }
 
-# Not used any more. Declared so the existing workspace variable doesn't warn.
 variable "cluster_collector_replicas" {
   type    = number
-  default = 1
+  default = 1 # set 0 only for the failure test
+}
+
+resource "kubernetes_namespace" "dynatrace" {
+  metadata {
+    name = "dynatrace"
+  }
+}
+
+resource "kubernetes_secret" "otel_dt" {
+  metadata {
+    name      = "otel-dynatrace"
+    namespace = kubernetes_namespace.dynatrace.metadata[0].name
+  }
+  data = {
+    token = var.dynatrace_data_ingest_token
+  }
 }
 
 locals {
-  otel_ns            = "kp-cis-aks-terraform-enterprise-ot-dev"
-  otel_chart_version = "0.183.2"
-
-  # Sandbox token is a platform token (dt0s16.*) -> Bearer.
-  # KP's DT_API_TOKEN is the package default, Api-Token.
-  dt_auth_scheme = "Bearer"
-
-  otel_overrides = yamlencode({
-    global = {
-      clusterName  = local.cluster_name
-      dtAuthScheme = local.dt_auth_scheme
+  dt_exporter = {
+    otlphttp = {
+      endpoint = "${var.dynatrace_env_url}/api/v2/otlp"
+      headers  = { Authorization = "Bearer $${env:DT_TOKEN}" }
     }
-  })
-}
+  }
 
-resource "kubernetes_namespace" "otel" {
-  metadata {
-    name = local.otel_ns
+  dt_token_env = {
+    name = "DT_TOKEN"
+    valueFrom = {
+      secretKeyRef = { name = "otel-dynatrace", key = "token" }
+    }
   }
-}
 
-# Same secret name and keys as KP
-resource "kubernetes_secret" "dt" {
-  metadata {
-    name      = "dynatrace-otelcol-dt-api-credentials"
-    namespace = kubernetes_namespace.otel.metadata[0].name
+  memory_limiter = {
+    check_interval         = "1s"
+    limit_percentage       = 80
+    spike_limit_percentage = 25
   }
-  data = {
-    DT_API_TOKEN = var.dynatrace_data_ingest_token
-    DT_ENDPOINT  = "${var.dynatrace_env_url}/api/v2/otlp"
-  }
-}
 
-# monitoring/rbac-lease.yaml, as Terraform
-resource "kubernetes_role_v1" "otel_lease" {
-  metadata {
-    name      = "tfe-otel-leader-election"
-    namespace = kubernetes_namespace.otel.metadata[0].name
-  }
-  rule {
-    api_groups = ["coordination.k8s.io"]
-    resources  = ["leases"]
-    verbs      = ["get", "list", "watch", "create", "update", "patch"]
+  # Collector scrapes its own internal metrics endpoint
+  self_scrape_job = {
+    job_name        = "otelcol-contrib"
+    scrape_interval = "30s"
+    static_configs  = [{ targets = ["$${env:MY_POD_IP}:8888"] }]
   }
 }
 
-resource "kubernetes_role_binding_v1" "otel_lease" {
-  metadata {
-    name      = "tfe-otel-leader-election"
-    namespace = kubernetes_namespace.otel.metadata[0].name
-  }
-  role_ref {
-    api_group = "rbac.authorization.k8s.io"
-    kind      = "Role"
-    name      = kubernetes_role_v1.otel_lease.metadata[0].name
-  }
-  subject {
-    kind      = "ServiceAccount"
-    name      = "dynatrace-collector-opentelemetry-collector"
-    namespace = kubernetes_namespace.otel.metadata[0].name
-  }
-}
-
-resource "helm_release" "kp_gateway" {
-  name            = "dynatrace-collector"
+# ---------------------------------------------------------------
+# Cluster collector
+# ---------------------------------------------------------------
+resource "helm_release" "otel_tfe" {
+  name            = "otel-tfe-metrics"
   repository      = "https://open-telemetry.github.io/opentelemetry-helm-charts"
   chart           = "opentelemetry-collector"
-  version         = local.otel_chart_version
-  namespace       = kubernetes_namespace.otel.metadata[0].name
+  version         = "0.183.0"
+  namespace       = kubernetes_namespace.dynatrace.metadata[0].name
+  wait            = var.cluster_collector_replicas > 0
+  timeout         = 300
+  atomic          = var.cluster_collector_replicas > 0
+  cleanup_on_fail = true
+
+  values = [yamlencode({
+    image        = { repository = "otel/opentelemetry-collector-contrib" }
+    mode         = "deployment"
+    replicaCount = max(var.cluster_collector_replicas, 1)
+    nodeSelector = var.cluster_collector_replicas == 0 ? { "failure-test" = "no-such-node" } : {}
+    rollout      = { strategy = "Recreate" }
+
+    resources = {
+      requests = { cpu = "100m", memory = "256Mi" }
+      limits   = { memory = "512Mi" }
+    }
+
+    clusterRole = {
+      create = true
+      rules = [
+        {
+          apiGroups = [""]
+          resources = ["events", "namespaces", "namespaces/status", "nodes", "nodes/spec", "pods", "pods/status", "replicationcontrollers", "replicationcontrollers/status", "resourcequotas", "services", "endpoints"]
+          verbs     = ["get", "list", "watch"]
+        },
+        {
+          apiGroups = ["apps"]
+          resources = ["daemonsets", "deployments", "replicasets", "statefulsets"]
+          verbs     = ["get", "list", "watch"]
+        },
+        {
+          apiGroups = ["batch"]
+          resources = ["jobs", "cronjobs"]
+          verbs     = ["get", "list", "watch"]
+        },
+        {
+          apiGroups = ["autoscaling"]
+          resources = ["horizontalpodautoscalers"]
+          verbs     = ["get", "list", "watch"]
+        },
+      ]
+    }
+
+    extraEnvs = [local.dt_token_env]
+
+    config = {
+      receivers = {
+        prometheus = {
+          config = {
+            scrape_configs = [
+              {
+                job_name        = "terraform-enterprise"
+                scrape_interval = "10s"
+                metrics_path    = "/metrics"
+                params          = { format = ["prometheus"] }
+                kubernetes_sd_configs = [{
+                  role       = "pod"
+                  namespaces = { names = ["tfe"] }
+                }]
+                relabel_configs = [
+                  {
+                    source_labels = ["__meta_kubernetes_pod_container_port_number"]
+                    regex         = "8443"
+                    action        = "keep"
+                  },
+                  {
+                    source_labels = ["__meta_kubernetes_pod_ip"]
+                    target_label  = "__address__"
+                    replacement   = "$$1:9090"
+                  },
+                  {
+                    source_labels = ["__meta_kubernetes_pod_name"]
+                    target_label  = "k8s_pod_name"
+                  },
+                ]
+              },
+              local.self_scrape_job,
+            ]
+          }
+        }
+
+        k8s_cluster = {
+          auth_type                   = "serviceAccount"
+          collection_interval         = "30s"
+          node_conditions_to_report   = ["Ready", "MemoryPressure", "DiskPressure"]
+          allocatable_types_to_report = ["cpu", "memory"]
+        }
+      }
+
+      processors = {
+        memory_limiter = local.memory_limiter
+        k8sattributes = {
+          auth_type   = "serviceAccount"
+          passthrough = false
+          extract = {
+            metadata = ["k8s.namespace.name", "k8s.pod.name", "k8s.deployment.name", "k8s.node.name"]
+          }
+          pod_association = [
+            { sources = [{ from = "connection" }] },
+          ]
+        }
+        cumulativetodelta = {}
+        batch             = {}
+      }
+
+      exporters = local.dt_exporter
+
+      service = {
+        pipelines = {
+          metrics = {
+            receivers  = ["prometheus", "k8s_cluster"] # TFE /metrics + own :8888 + cluster state
+            processors = ["memory_limiter", "cumulativetodelta", "batch"]
+            exporters  = ["otlphttp"]
+          }
+          "metrics/agents" = {
+            receivers  = ["otlp"] # tfc-agents
+            processors = ["memory_limiter", "k8sattributes", "cumulativetodelta", "batch"]
+            exporters  = ["otlphttp"]
+          }
+        }
+      }
+    }
+  })]
+
+  depends_on = [kubernetes_secret.otel_dt]
+}
+
+# ---------------------------------------------------------------
+# Node collector
+# ---------------------------------------------------------------
+resource "helm_release" "otel_node" {
+  name            = "otel-node-metrics"
+  repository      = "https://open-telemetry.github.io/opentelemetry-helm-charts"
+  chart           = "opentelemetry-collector"
+  version         = "0.183.0"
+  namespace       = kubernetes_namespace.dynatrace.metadata[0].name
   wait            = true
-  timeout         = 600
+  timeout         = 300
   atomic          = true
   cleanup_on_fail = true
 
-  values = [
-    file("${path.module}/monitoring/values-gateway.yaml"),
-    local.otel_overrides,
-  ]
+  values = [yamlencode({
+    mode  = "daemonset"
+    image = { repository = "otel/opentelemetry-collector-contrib" }
 
-  depends_on = [
-    kubernetes_secret.dt,
-    kubernetes_role_binding_v1.otel_lease,
-  ]
+    resources = {
+      requests = { cpu = "50m", memory = "128Mi" }
+      limits   = { memory = "512Mi" }
+    }
+
+    clusterRole = {
+      create = true
+      rules = [
+        {
+          apiGroups = [""]
+          resources = ["nodes", "nodes/stats", "nodes/proxy", "pods", "namespaces"]
+          verbs     = ["get", "list", "watch"]
+        },
+        {
+          apiGroups = ["apps"]
+          resources = ["replicasets", "deployments"]
+          verbs     = ["get", "list", "watch"]
+        },
+      ]
+    }
+
+    extraEnvs = [
+      local.dt_token_env,
+      { name = "K8S_NODE_NAME", valueFrom = { fieldRef = { fieldPath = "spec.nodeName" } } },
+      { name = "K8S_NODE_IP", valueFrom = { fieldRef = { fieldPath = "status.hostIP" } } },
+    ]
+
+    config = {
+      receivers = {
+        kubeletstats = {
+          auth_type            = "serviceAccount"
+          collection_interval  = "30s"
+          endpoint             = "https://$${env:K8S_NODE_IP}:10250"
+          insecure_skip_verify = true
+          metric_groups        = ["node", "pod", "container"]
+        }
+
+        prometheus = {
+          config = {
+            scrape_configs = [local.self_scrape_job]
+          }
+        }
+      }
+
+      processors = {
+        memory_limiter = local.memory_limiter
+        k8sattributes = {
+          auth_type   = "serviceAccount"
+          passthrough = false
+          filter      = { node_from_env_var = "K8S_NODE_NAME" }
+          extract = {
+            metadata = ["k8s.namespace.name", "k8s.pod.name", "k8s.pod.uid", "k8s.deployment.name", "k8s.node.name"]
+          }
+          pod_association = [
+            { sources = [{ from = "resource_attribute", name = "k8s.pod.uid" }] },
+            { sources = [{ from = "resource_attribute", name = "k8s.pod.ip" }] },
+          ]
+        }
+        cumulativetodelta = {}
+        batch             = {}
+      }
+
+      exporters = local.dt_exporter
+
+      service = {
+        pipelines = {
+          metrics = {
+            receivers  = ["kubeletstats"]
+            processors = ["memory_limiter", "k8sattributes", "cumulativetodelta", "batch"]
+            exporters  = ["otlphttp"]
+          }
+          "metrics/self" = {
+            receivers  = ["prometheus"] # own :8888
+            processors = ["memory_limiter", "cumulativetodelta", "batch"]
+            exporters  = ["otlphttp"]
+          }
+        }
+      }
+    }
+  })]
+
+  depends_on = [kubernetes_secret.otel_dt]
 }
 
-resource "helm_release" "kp_node" {
-  name            = "tfe-node-metrics"
-  repository      = "https://open-telemetry.github.io/opentelemetry-helm-charts"
-  chart           = "opentelemetry-collector"
-  version         = local.otel_chart_version
-  namespace       = kubernetes_namespace.otel.metadata[0].name
-  wait            = true
-  timeout         = 600
-  atomic          = true
-  cleanup_on_fail = true
-
-  values = [
-    file("${path.module}/monitoring/values-node.yaml"),
-    local.otel_overrides,
-  ]
-
-  # Node collectors send to the gateway Service
-  depends_on = [helm_release.kp_gateway]
-}
-
-# --- TEMP: pod status in the OTel namespace ---
+# --- TEMP: pod status in the dynatrace namespace ---
 data "kubernetes_resources" "obs_pods" {
   api_version = "v1"
   kind        = "Pod"
-  namespace   = local.otel_ns
-  depends_on  = [helm_release.kp_node]
+  namespace   = "dynatrace"
 }
 
 output "debug_obs_pods" {
