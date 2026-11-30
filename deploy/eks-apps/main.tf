@@ -1,5 +1,5 @@
-variable "region"      { default = "us-east-1" }
-variable "tfe_fqdn"    { default = "tfe.kranthi-katepalli.sbx.hashidemos.io" }
+variable "region" { default = "us-east-1" }
+variable "tfe_fqdn" { default = "tfe.kranthi-katepalli.sbx.hashidemos.io" }
 variable "tfe_license" {
   type      = string
   sensitive = true

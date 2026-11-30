@@ -1,0 +1,300 @@
+# -----------------------------------------------------------------------------
+# KP Terraform Enterprise monitoring: gateway collector
+#
+# Replaces the values file of the EXISTING release "dynatrace-collector"
+# (chart open-telemetry/opentelemetry-collector) in the OTel namespace:
+#   dev  kp-cis-aks-terraform-enterprise-ot-dev
+#   prod kp-cis-aks-terraform-enterprise-ot-prod
+#   dr   kp-cis-aks-terraform-enterprise-ot-dr
+#
+# Keep the release name. The Service name the agents point at,
+# dynatrace-collector-opentelemetry-collector, comes from it.
+#
+# What this collector does:
+#   - receives OTLP from tfc-agent (unchanged: gRPC 4317)
+#   - receives OTLP from the node collectors (values-node.yaml)
+#   - collects cluster state from the Kubernetes API (k8s_cluster),
+#     one replica at a time through leader election
+#   - adds Kubernetes and TFE attributes to everything
+#   - converts to delta and exports to Dynatrace (the only egress point)
+#   - reports on itself (self-monitoring)
+#
+# Pinned: chart open-telemetry/opentelemetry-collector 0.183.2,
+#         Dynatrace OTel Collector 0.61.0.
+# Component names are the current ones (otlp_http, cumulative_to_delta,
+# k8s_attributes, kubelet_stats). They need collector 0.53.0 or later.
+# -----------------------------------------------------------------------------
+
+mode: deployment
+replicaCount: 2
+
+image:
+  # Replace with KP's vendor-scanned mirror of
+  # ghcr.io/dynatrace/dynatrace-otel-collector/dynatrace-otel-collector
+  repository: ghcr.io/dynatrace/dynatrace-otel-collector/dynatrace-otel-collector
+  tag: "0.61.0"
+command:
+  name: dynatrace-otel-collector
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: topology.kubernetes.io/zone
+    whenUnsatisfiable: ScheduleAnyway
+    labelSelector:
+      matchLabels:
+        app.kubernetes.io/name: opentelemetry-collector
+        app.kubernetes.io/instance: dynatrace-collector
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 512Mi
+  limits:
+    memory: 1Gi
+# GOMEMLIMIT is set by the chart to 80% of the memory limit.
+useGOMEMLIMIT: true
+
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  privileged: false
+  capabilities:
+    drop: [ALL]
+  seccompProfile:
+    type: RuntimeDefault
+
+# Only OTLP is used. Jaeger and Zipkin ports are closed.
+ports:
+  otlp:
+    enabled: true
+  otlp-http:
+    enabled: true
+  jaeger-compact:
+    enabled: false
+  jaeger-thrift:
+    enabled: false
+  jaeger-grpc:
+    enabled: false
+  zipkin:
+    enabled: false
+  metrics:
+    enabled: true   # 8888, collector's own Prometheus endpoint, for kubectl port-forward checks
+
+extraEnvs:
+  - name: DT_API_TOKEN
+    valueFrom:
+      secretKeyRef:
+        name: dynatrace-otelcol-dt-api-credentials
+        key: DT_API_TOKEN
+  - name: DT_ENDPOINT
+    valueFrom:
+      secretKeyRef:
+        name: dynatrace-otelcol-dt-api-credentials
+        key: DT_ENDPOINT
+  # Api-Token for a Dynatrace access token (dt0c01.*), Bearer for a
+  # platform token (dt0s16.*). Override: --set global.dtAuthScheme=Bearer
+  - name: DT_AUTH_SCHEME
+    value: "{{ .Values.global.dtAuthScheme | default \"Api-Token\" }}"
+  # Set per environment at install: --set global.clusterName=<AKS cluster name>
+  - name: CLUSTER_NAME
+    value: "{{ required \"set global.clusterName\" .Values.global.clusterName }}"
+  - name: TFE_OTEL_POD_NAMESPACE
+    valueFrom:
+      fieldRef:
+        fieldPath: metadata.namespace
+  - name: TFE_OTEL_POD_NAME
+    valueFrom:
+      fieldRef:
+        fieldPath: metadata.name
+
+serviceAccount:
+  create: true
+
+# Cluster-wide read access for k8s_cluster and k8sattributes.
+# Leader election lease permissions are namespaced: see rbac-lease.yaml.
+clusterRole:
+  create: true
+  rules:
+    - apiGroups: [""]
+      resources:
+        - events
+        - namespaces
+        - namespaces/status
+        - nodes
+        - nodes/spec
+        - pods
+        - pods/status
+        - replicationcontrollers
+        - replicationcontrollers/status
+        - resourcequotas
+        - services
+        - persistentvolumes
+        - persistentvolumeclaims
+      verbs: [get, list, watch]
+    - apiGroups: [apps]
+      resources: [daemonsets, deployments, replicasets, statefulsets]
+      verbs: [get, list, watch]
+    - apiGroups: [batch]
+      resources: [jobs, cronjobs]
+      verbs: [get, list, watch]
+    - apiGroups: [autoscaling]
+      resources: [horizontalpodautoscalers]
+      verbs: [get, list, watch]
+
+config:
+  # Remove chart defaults that are not used. A null removes the key.
+  receivers:
+    jaeger: null
+    zipkin: null
+    prometheus: null
+
+    otlp:
+      protocols:
+        grpc:
+          endpoint: ${env:MY_POD_IP}:4317
+        http:
+          endpoint: ${env:MY_POD_IP}:4318
+
+    # Cluster state: pod phase, restarts, readiness, requests and limits,
+    # deployment and replica counts, node conditions. Leader-elected so
+    # only one replica reports.
+    k8s_cluster:
+      auth_type: serviceAccount
+      collection_interval: 30s
+      k8s_leader_elector: k8s_leader_elector
+      allocatable_types_to_report: [cpu, memory, pods, ephemeral-storage]
+      node_conditions_to_report: [Ready, MemoryPressure, DiskPressure, PIDPressure, NetworkUnavailable]
+      metrics:
+        k8s.node.condition:
+          enabled: true
+        k8s.pod.status_reason:
+          enabled: true
+
+  extensions:
+    health_check:
+      endpoint: ${env:MY_POD_IP}:13133
+    k8s_leader_elector:
+      auth_type: serviceAccount
+      lease_name: tfe-otel-k8s-cluster
+      lease_namespace: ${env:TFE_OTEL_POD_NAMESPACE}
+
+  processors:
+    memory_limiter:
+      check_interval: 1s
+      limit_percentage: 80
+      spike_limit_percentage: 25
+
+    batch:
+      send_batch_size: 2000
+      send_batch_max_size: 4000
+      timeout: 5s
+
+    # Adds namespace, pod, workload and node to OTLP data from tfc-agent
+    # (matched by the agent pod's IP) and to data from the node collectors.
+    k8s_attributes:
+      auth_type: serviceAccount
+      passthrough: false
+      extract:
+        metadata:
+          - k8s.namespace.name
+          - k8s.pod.name
+          - k8s.pod.uid
+          - k8s.deployment.name
+          - k8s.replicaset.name
+          - k8s.statefulset.name
+          - k8s.daemonset.name
+          - k8s.job.name
+          - k8s.node.name
+      pod_association:
+        - sources:
+            - from: resource_attribute
+              name: k8s.pod.uid
+        - sources:
+            - from: resource_attribute
+              name: k8s.pod.ip
+        - sources:
+            - from: connection
+
+    # Stable TFE labels, so dashboards split on organization and component
+    # instead of regex on generated pod names.
+    transform/tfe:
+      error_mode: ignore
+      metric_statements:
+        - context: resource
+          statements:
+            - set(attributes["k8s.cluster.name"], "${env:CLUSTER_NAME}")
+            - set(attributes["tfe.component"], "tfe-app") where IsMatch(attributes["k8s.namespace.name"], "^kp-cis-aks-terraform-enterprise-(dev|prod|dr)$")
+            - set(attributes["tfe.component"], "tfe-run") where IsMatch(attributes["k8s.namespace.name"], "^kp-cis-aks-terraform-enterprise-(dev|prod|dr)-agents$")
+            - set(attributes["tfe.component"], "telemetry") where IsMatch(attributes["k8s.namespace.name"], "^kp-cis-aks-terraform-enterprise-ot-(dev|prod|dr)$")
+            - set(attributes["tfe.component"], "agent-pool") where IsMatch(attributes["k8s.namespace.name"], "^kp-cis-aks-agentpool-")
+            - set(attributes["tfe.organization"], attributes["k8s.namespace.name"]) where IsMatch(attributes["k8s.namespace.name"], "^kp-cis-aks-agentpool-.+-(dev|prod|dr)$")
+            - replace_pattern(attributes["tfe.organization"], "^kp-cis-aks-agentpool-(.+)-(dev|prod|dr)$", "$$1")
+      trace_statements:
+        - context: resource
+          statements:
+            - set(attributes["k8s.cluster.name"], "${env:CLUSTER_NAME}")
+
+    # Dynatrace ingests delta temporality only. Data already in delta passes through.
+    cumulative_to_delta:
+      max_staleness: 25h
+
+  exporters:
+    debug: null
+    otlp_http:
+      endpoint: ${env:DT_ENDPOINT}
+      headers:
+        Authorization: "${env:DT_AUTH_SCHEME} ${env:DT_API_TOKEN}"
+      sending_queue:
+        enabled: true
+        num_consumers: 4
+        queue_size: 5000
+      retry_on_failure:
+        enabled: true
+
+  service:
+    extensions: [health_check, k8s_leader_elector]
+    telemetry:
+      logs:
+        level: info
+      metrics:
+        level: detailed
+        readers:
+          # Local endpoint for kubectl port-forward checks.
+          - pull:
+              exporter:
+                prometheus:
+                  host: ${env:MY_POD_IP}
+                  port: 8888
+          # Self-monitoring: sent to this collector's own OTLP receiver,
+          # so it leaves through the same export as everything else.
+          - periodic:
+              interval: 30000
+              exporter:
+                otlp:
+                  protocol: http/protobuf
+                  endpoint: http://${env:MY_POD_IP}:4318
+                  temporality_preference: delta
+      resource:
+        k8s.namespace.name: ${env:TFE_OTEL_POD_NAMESPACE}
+        k8s.pod.name: ${env:TFE_OTEL_POD_NAME}
+        k8s.cluster.name: ${env:CLUSTER_NAME}
+    pipelines:
+      traces:
+        receivers: [otlp]
+        processors: [memory_limiter, k8s_attributes, transform/tfe, batch]
+        exporters: [otlp_http]
+      metrics:
+        receivers: [otlp, k8s_cluster]
+        processors: [memory_limiter, k8s_attributes, transform/tfe, cumulative_to_delta, batch]
+        exporters: [otlp_http]
+      logs:
+        receivers: [otlp]
+        processors: [memory_limiter, batch]
+        exporters: [otlp_http]

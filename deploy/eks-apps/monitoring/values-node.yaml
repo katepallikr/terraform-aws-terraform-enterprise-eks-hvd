@@ -1,0 +1,306 @@
+# -----------------------------------------------------------------------------
+# KP Terraform Enterprise monitoring: node collector (NEW release)
+#
+#   helm upgrade -i tfe-node-metrics open-telemetry/opentelemetry-collector \
+#     -n <OTel namespace> -f values-node.yaml --set global.clusterName=<cluster>
+#
+# One collector per node (DaemonSet). Each one:
+#   - reads container, pod, node and volume metrics from its own kubelet
+#     (kubeletstats, port 10250 on the node IP)
+#   - scrapes the TFE /metrics endpoint of the TFE pods on its own node only,
+#     so nothing is scraped twice however many TFE pods or nodes there are
+#   - sends everything over OTLP to the gateway collector in the same
+#     namespace. Nothing on the node talks to Dynatrace directly.
+#
+# Opens no ports on the node. Needs no hostPath, no host network,
+# no privileged mode and no OneAgent or ActiveGate.
+#
+# Pinned: chart open-telemetry/opentelemetry-collector 0.183.2,
+#         Dynatrace OTel Collector 0.61.0 (0.53.0 or later for these
+#         component names).
+# -----------------------------------------------------------------------------
+
+mode: daemonset
+
+image:
+  # Replace with KP's vendor-scanned mirror (same image as the gateway).
+  repository: ghcr.io/dynatrace/dynatrace-otel-collector/dynatrace-otel-collector
+  tag: "0.61.0"
+command:
+  name: dynatrace-otel-collector
+
+# Run on every node, including tainted agent node pools added later.
+tolerations:
+  - operator: Exists
+
+# 512Mi: measured idle at about 235 MB RSS per node collector in the
+# HashiCorp test environment. Smaller limits put it over the 80%
+# memory_limiter threshold.
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    memory: 512Mi
+useGOMEMLIMIT: true
+
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  privileged: false
+  capabilities:
+    drop: [ALL]
+  seccompProfile:
+    type: RuntimeDefault
+
+# No receivers listen on this collector. All chart ports off, which also
+# means no hostPort is opened on any node.
+ports:
+  otlp:
+    enabled: false
+  otlp-http:
+    enabled: false
+  jaeger-compact:
+    enabled: false
+  jaeger-thrift:
+    enabled: false
+  jaeger-grpc:
+    enabled: false
+  zipkin:
+    enabled: false
+  metrics:
+    enabled: false
+
+extraEnvs:
+  - name: CLUSTER_NAME
+    value: "{{ required \"set global.clusterName\" .Values.global.clusterName }}"
+  - name: TFE_OTEL_NODE_NAME
+    valueFrom:
+      fieldRef:
+        fieldPath: spec.nodeName
+  - name: TFE_OTEL_NODE_IP
+    valueFrom:
+      fieldRef:
+        fieldPath: status.hostIP
+  - name: TFE_OTEL_POD_NAMESPACE
+    valueFrom:
+      fieldRef:
+        fieldPath: metadata.namespace
+  - name: TFE_OTEL_POD_NAME
+    valueFrom:
+      fieldRef:
+        fieldPath: metadata.name
+
+serviceAccount:
+  create: true
+
+clusterRole:
+  create: true
+  rules:
+    # kubelet_stats: /stats/summary
+    - apiGroups: [""]
+      resources: [nodes/stats]
+      verbs: [get]
+    # kubelet_stats: /pods, needed for the limit and request utilization
+    # metrics. On clusters without fine-grained kubelet authorization
+    # (KubeletFineGrainedAuthz, on by default from Kubernetes 1.33)
+    # the kubelet checks nodes/proxy instead. Add it only if
+    # the verify script shows /pods returning 403.
+    - apiGroups: [""]
+      resources: [nodes/pods]
+      verbs: [get]
+    # Prometheus pod discovery and k8sattributes
+    - apiGroups: [""]
+      resources: [pods, namespaces, nodes]
+      verbs: [get, list, watch]
+    - apiGroups: [apps]
+      resources: [replicasets]
+      verbs: [get, list, watch]
+
+config:
+  receivers:
+    jaeger: null
+    zipkin: null
+    otlp: null
+
+    # Container, pod, node and volume resource metrics from this node's kubelet.
+    kubelet_stats:
+      auth_type: serviceAccount
+      endpoint: https://${env:TFE_OTEL_NODE_IP}:10250
+      # The kubelet serving certificate is not issued for the node IP on AKS
+      # or EKS by default. This matches Dynatrace's published example. If KP
+      # security requires verification, see README "Kubelet TLS".
+      insecure_skip_verify: true
+      collection_interval: 30s
+      metric_groups: [node, pod, container, volume]
+      extra_metadata_labels: [k8s.volume.type]
+      metrics:
+        k8s.pod.uptime:
+          enabled: true
+        container.uptime:
+          enabled: true
+        k8s.node.uptime:
+          enabled: true
+        k8s.pod.cpu_limit_utilization:
+          enabled: true
+        k8s.pod.memory_limit_utilization:
+          enabled: true
+        k8s.pod.cpu_request_utilization:
+          enabled: true
+        k8s.pod.memory_request_utilization:
+          enabled: true
+        k8s.container.cpu_limit_utilization:
+          enabled: true
+        k8s.container.memory_limit_utilization:
+          enabled: true
+        k8s.container.cpu_request_utilization:
+          enabled: true
+        k8s.container.memory_request_utilization:
+          enabled: true
+
+    # TFE application metrics. Only TFE pods on this node.
+    prometheus:
+      config:
+        scrape_configs:
+          - job_name: terraform-enterprise
+            scrape_interval: 10s     # TFE holds values for 15s; must be below that
+            scrape_timeout: 5s
+            metrics_path: /metrics
+            params:
+              format: [prometheus]   # must be a param; in metrics_path it is URL-encoded and 404s
+            kubernetes_sd_configs:
+              - role: pod
+                selectors:
+                  - role: pod
+                    field: spec.nodeName=${env:TFE_OTEL_NODE_NAME}
+                    label: app=terraform-enterprise
+            relabel_configs:
+              - source_labels: [__meta_kubernetes_pod_phase]
+                regex: Running
+                action: keep
+              # Pod discovery makes one target per container port. Keep the
+              # metrics port only; __address__ is then <pod IP>:9090.
+              - source_labels: [__meta_kubernetes_pod_container_port_number]
+                regex: "9090"
+                action: keep
+              - source_labels: [__meta_kubernetes_namespace]
+                target_label: k8s_namespace_name
+              - source_labels: [__meta_kubernetes_pod_name]
+                target_label: k8s_pod_name
+
+  extensions:
+    health_check:
+      endpoint: ${env:MY_POD_IP}:13133
+
+  processors:
+    memory_limiter:
+      check_interval: 1s
+      limit_percentage: 80
+      spike_limit_percentage: 25
+
+    batch:
+      send_batch_size: 1000
+      timeout: 5s
+
+    # Drop volume series that are noise (config maps, secrets, emptyDir).
+    # Same rules as Dynatrace's published Kubernetes example.
+    filter/volumes:
+      error_mode: ignore
+      metrics:
+        metric:
+          - 'IsMatch(name, "k8s.volume.*") and resource.attributes["k8s.volume.type"] == nil'
+          - 'resource.attributes["k8s.volume.type"] == "configMap"'
+          - 'resource.attributes["k8s.volume.type"] == "emptyDir"'
+          - 'resource.attributes["k8s.volume.type"] == "secret"'
+
+    # Workload names for pods on this node only.
+    k8s_attributes:
+      auth_type: serviceAccount
+      filter:
+        node_from_env_var: TFE_OTEL_NODE_NAME
+      extract:
+        metadata:
+          - k8s.namespace.name
+          - k8s.pod.name
+          - k8s.pod.uid
+          - k8s.deployment.name
+          - k8s.replicaset.name
+          - k8s.statefulset.name
+          - k8s.daemonset.name
+          - k8s.job.name
+          - k8s.node.name
+      pod_association:
+        - sources:
+            - from: resource_attribute
+              name: k8s.pod.uid
+        - sources:
+            - from: resource_attribute
+              name: k8s.pod.name
+            - from: resource_attribute
+              name: k8s.namespace.name
+
+    # Prometheus receiver output: move the scrape labels onto the resource
+    # so k8sattributes can match the TFE pod.
+    transform/promresource:
+      error_mode: ignore
+      metric_statements:
+        - context: datapoint
+          statements:
+            - set(resource.attributes["k8s.namespace.name"], attributes["k8s_namespace_name"]) where attributes["k8s_namespace_name"] != nil
+            - set(resource.attributes["k8s.pod.name"], attributes["k8s_pod_name"]) where attributes["k8s_pod_name"] != nil
+            - delete_key(attributes, "k8s_namespace_name")
+            - delete_key(attributes, "k8s_pod_name")
+
+    metric_start_time: {}
+
+    cumulative_to_delta:
+      max_staleness: 25h
+
+  exporters:
+    debug: null
+    otlp_grpc:
+      endpoint: dynatrace-collector-opentelemetry-collector.${env:TFE_OTEL_POD_NAMESPACE}.svc.cluster.local:4317
+      tls:
+        insecure: true
+      sending_queue:
+        enabled: true
+        queue_size: 2000
+      retry_on_failure:
+        enabled: true
+
+  service:
+    extensions: [health_check]
+    telemetry:
+      logs:
+        level: info
+      metrics:
+        level: detailed
+        readers:
+          - periodic:
+              interval: 30000
+              exporter:
+                otlp:
+                  protocol: http/protobuf
+                  endpoint: http://dynatrace-collector-opentelemetry-collector.${env:TFE_OTEL_POD_NAMESPACE}.svc.cluster.local:4318
+                  temporality_preference: delta
+      resource:
+        k8s.namespace.name: ${env:TFE_OTEL_POD_NAMESPACE}
+        k8s.pod.name: ${env:TFE_OTEL_POD_NAME}
+        k8s.node.name: ${env:TFE_OTEL_NODE_NAME}
+        k8s.cluster.name: ${env:CLUSTER_NAME}
+    pipelines:
+      metrics/kubelet:
+        receivers: [kubelet_stats]
+        processors: [memory_limiter, filter/volumes, k8s_attributes, cumulative_to_delta, batch]
+        exporters: [otlp_grpc]
+      metrics/tfe:
+        receivers: [prometheus]
+        processors: [memory_limiter, transform/promresource, k8s_attributes, metric_start_time, cumulative_to_delta, batch]
+        exporters: [otlp_grpc]
+      # Chart default pipelines removed.
+      traces: null
+      logs: null
+      metrics: null

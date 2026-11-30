@@ -33,7 +33,7 @@ locals {
 
   pool_ns = { for org, _ in local.orgs : org => "kp-cis-aks-agentpool-${org}-prod" }
 
-  otlp_address = "otel-tfe-metrics-opentelemetry-collector.dynatrace.svc.cluster.local:4317"
+  otlp_address = "dynatrace-collector-opentelemetry-collector.kp-cis-aks-terraform-enterprise-ot-dev.svc.cluster.local:4317"
 }
 
 # --- Operator ---
