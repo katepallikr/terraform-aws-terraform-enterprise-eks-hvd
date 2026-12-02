@@ -36,7 +36,7 @@ output "debug_agentpool_status" {
     }
     deployments = {
       for org, d in data.kubernetes_resources.dbg_pool_deploys : org => [
-        for dep in d.objects : "${dep.metadata.name} ready=${try(dep.status.readyReplicas, 0)}/${try(dep.spec.replicas, 0)}"
+        for dep in d.objects : "${dep.metadata.name} ready=${coalesce(try(dep.status.readyReplicas, null), 0)}/${coalesce(try(dep.spec.replicas, null), 0)}"
       ]
     }
     operator_pods = {
