@@ -29,7 +29,7 @@ resource "helm_release" "tfe" {
   values = [
     local.infra.helm_overrides_values,
     yamlencode({
-      replicaCount = 1
+      replicaCount = var.lab_tfe_replicas
       image = {
         tag = var.tfe_image_tag
       }
@@ -46,14 +46,17 @@ resource "helm_release" "tfe" {
       }
       env = {
         secretRefs = [{ name = kubernetes_secret.tfe_secrets.metadata[0].name }]
-        variables = {
-          TFE_IACT_SUBNETS    = "10.0.0.0/16,99.184.59.36/32"
-          TFE_IACT_TIME_LIMIT = "120"
-        }
+        variables = merge(
+          {
+            TFE_IACT_SUBNETS    = "10.0.0.0/16,99.184.59.36/32"
+            TFE_IACT_TIME_LIMIT = "120"
+          },
+          local.lab_capacity_env,
+        )
       }
       pod = {
         annotations = {
-          "config-rev" = "3"
+          "config-rev" = local.lab_config_rev
         }
       }
       service = {
@@ -103,4 +106,38 @@ output "tfe_nlb_hostname" {
 
 output "tfe_url" {
   value = "https://${var.tfe_fqdn}"
+}
+
+############################################
+# LAB: Section 3 capacity tests. Defaults = current behaviour.
+############################################
+variable "lab_tfe_replicas" {
+  type    = number
+  default = 1
+}
+
+variable "lab_capacity_concurrency" {
+  type    = string
+  default = ""
+}
+
+variable "lab_capacity_cpu" {
+  type    = string
+  default = ""
+}
+
+variable "lab_capacity_memory" {
+  type    = string
+  default = ""
+}
+
+locals {
+  lab_capacity_env = { for k, v in {
+    TFE_CAPACITY_CONCURRENCY = var.lab_capacity_concurrency
+    TFE_CAPACITY_CPU         = var.lab_capacity_cpu
+    TFE_CAPACITY_MEMORY      = var.lab_capacity_memory
+  } : k => v if v != "" }
+
+  # "3" keeps today's pods untouched; any capacity setting restarts them.
+  lab_config_rev = length(local.lab_capacity_env) == 0 ? "3" : "3-${var.lab_capacity_concurrency}-${var.lab_capacity_cpu}-${var.lab_capacity_memory}"
 }

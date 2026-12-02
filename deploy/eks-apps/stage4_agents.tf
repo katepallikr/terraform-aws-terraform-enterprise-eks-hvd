@@ -99,7 +99,7 @@ resource "kubernetes_manifest" "agentpool" {
       name      = each.key # deployment becomes agents-of-<org>
       namespace = each.value
     }
-    spec = {
+    spec = merge({
       organization = each.key
       name         = "${each.key}-pool"
       token = {
@@ -107,8 +107,8 @@ resource "kubernetes_manifest" "agentpool" {
       }
       agentTokens = [{ name = "k8s" }]
       agentDeployment = {
-        replicas = 2
-        spec = {
+        replicas = each.key == local.lab_pool ? var.lab_prod03_replicas : 2
+        spec = merge({
           containers = [{
             name  = "tfc-agent"
             image = "hashicorp/tfc-agent:latest"
@@ -130,9 +130,15 @@ resource "kubernetes_manifest" "agentpool" {
             name      = "sandbox-ca"
             configMap = { name = "sandbox-ca" }
           }]
-        }
+          }, { for k, v in { terminationGracePeriodSeconds = var.lab_prod03_grace_seconds } : k => v if each.key == local.lab_pool && v != null })
       }
-    }
+    }, { for k, v in {
+      autoscaling = {
+        minReplicas           = 0
+        maxReplicas           = 3
+        cooldownPeriodSeconds = 300
+      }
+    } : k => v if each.key == local.lab_pool && var.lab_prod03_autoscale })
   }
 
   depends_on = [
@@ -161,4 +167,26 @@ output "debug_pool_pods" {
       }
     ]
   }
+}
+
+############################################
+# LAB: Section 3 agent tests (prod-03 pool only). Defaults = current behaviour.
+############################################
+variable "lab_prod03_replicas" {
+  type    = number
+  default = 2
+}
+
+variable "lab_prod03_grace_seconds" {
+  type    = number
+  default = null
+}
+
+variable "lab_prod03_autoscale" {
+  type    = bool
+  default = false
+}
+
+locals {
+  lab_pool = "az-services-kp-azure-prod-03"
 }
